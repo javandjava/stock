@@ -32,7 +32,8 @@ def main():
     
     # 数据获取命令
     data_parser = subparsers.add_parser('data', help='数据获取操作')
-    data_parser.add_argument('action', choices=['stocks', 'history'], help='数据获取操作: stocks(拉取股票列表), history(拉取历史数据)')
+    data_parser.add_argument('action', choices=['stocks', 'history','technical'], help='数据获取操作: stocks(拉取股票列表), history(拉取历史数据), technical(计算技术指标)')
+    data_parser.add_argument('--symbol', type=str, help='指定股票代码，仅对technical操作有效')
     data_parser.add_argument('--batch-size', type=int, default=10, help='每批次处理股票数量，仅对history操作有效')
     data_parser.add_argument('--count', type=int, default=10, help='处理股票总数量限制，仅对history操作有效')
     data_parser.add_argument('--start-index', type=int, default=0, help='起始股票索引位置，仅对history操作有效')
@@ -122,6 +123,21 @@ def handle_data_command(args, config):
         
         sqs.get_all_stocks_full_history(batch_size=args.batch_size, start_index=args.start_index, count=args.count)
         logger.info("历史数据拉取完成")
+        
+    elif args.action == 'technical':
+        if args.symbol:
+            # 计算指定股票的技术指标
+            logger.info(f"开始计算股票 {args.symbol} 的技术指标...")
+            success = sqs.calculate_stock_technical(args.symbol)
+            if success:
+                logger.info(f"股票 {args.symbol} 技术指标计算完成")
+            else:
+                logger.error(f"股票 {args.symbol} 技术指标计算失败")
+        else:
+            # 计算所有股票的技术指标
+            logger.info(f"开始计算所有股票的技术指标，起始索引: {args.start_index}，限制数量: {args.count}")
+            result = sqs.calculate_all_stocks_technical(start_index=args.start_index, count=args.count)
+            logger.info(f"技术指标计算完成，总计: {result['total']}，成功: {result['success']}，失败: {result['failed']}")
 
 if __name__ == "__main__":
     main()

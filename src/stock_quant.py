@@ -13,7 +13,7 @@ from models.stock_basic import StockBasic
 from models.stock_daily import StockDaily
 from models.stock_history_success import StockHistorySuccess
 from config import get_config
-
+from technical_analyzer import TechnicalAnalyzer
 logger = logging.getLogger(__name__)
 
 class StockQuantSystem:
@@ -21,7 +21,8 @@ class StockQuantSystem:
         self.config = config or get_config()
         self.db_manager = DatabaseManager(config)
         self.thread_pool = ThreadPoolManager(max_workers=self.config.MAX_WORKERS)
-
+        self.tech_analyzer = TechnicalAnalyzer()
+    
     def get_sh_stocks(self):
         """获取上交所股票列表"""
         try:
@@ -197,8 +198,6 @@ class StockQuantSystem:
         except Exception as e:
             logger.error(f"获取股票 {symbol} 日线数据失败: {e}")
             return pd.DataFrame()
-
-    
 
     def save_daily_data(self, symbol: str, df: pd.DataFrame):
         """
@@ -492,3 +491,150 @@ class StockQuantSystem:
             logger.error(f"保存/更新记录失败: {e}")
         finally:
             session.close()
+    
+    def calculate_stock_technical(self, symbol: str) -> bool:
+        """
+        计算单只股票的技术指标
+        
+        Args:
+            symbol: 股票代码
+            
+        Returns:
+            bool: 是否成功计算
+        """
+        try:
+            logger.info(f"开始计算股票 {symbol} 的技术指标")
+            
+            # 获取数据库中的日线数据
+            session = self.db_manager.get_session()
+            try:
+                # 查询该股票的所有日线数据，按日期排序
+                daily_data = session.query(StockDaily).filter_by(symbol=symbol)\
+                    .order_by(StockDaily.trade_date.asc()).all()
+                
+                if not daily_data:
+                    logger.warning(f"股票 {symbol} 没有日线数据")
+                    return False
+                
+                logger.info(f"获取到股票 {symbol} 的 {len(daily_data)} 条日线数据")
+                
+                # 转换为DataFrame格式
+                df = pd.DataFrame([{
+                    'trade_date': item.trade_date,
+                    'open': item.open,
+                    'high': item.high,
+                    'low': item.low,
+                    'close': item.close,
+                    'volume': item.volume
+                } for item in daily_data])
+                
+            except Exception as e:
+                logger.error(f"获取股票 {symbol} 日线数据失败: {e}")
+                return False
+            finally:
+                session.close()
+            
+            # 计算技术指标
+            try:
+                tech_df = self.tech_analyzer.calculate_all_indicators(df)
+                logger.info(f"成功计算股票 {symbol} 的技术指标")
+            except Exception as e:
+                logger.error(f"计算股票 {symbol} 技术指标失败: {e}")
+                return False
+            
+            # 准备数据用于数据库存储
+            tech_data_list = self.tech_analyzer.prepare_data_for_db(symbol, tech_df)
+            
+            # 保存到数据库
+            session = self.db_manager.get_session()
+            try:
+                # 导入StockTechnical模型
+                from models.stock_technical import StockTechnical
+                
+                for tech_data in tech_data_list:
+                    # 检查是否已存在该日期的技术指标数据
+                    existing = session.query(StockTechnical).filter_by(
+                        symbol=symbol,
+                        trade_date=tech_data['trade_date']
+                    ).first()
+                    
+                    if existing:
+                        # 更新现有记录
+                        for key, value in tech_data.items():
+                            if key not in ['symbol', 'trade_date']:
+                                setattr(existing, key, value)
+                    else:
+                        # 创建新记录
+                        new_tech = StockTechnical(**tech_data)
+                        session.add(new_tech)
+                
+                session.commit()
+                logger.info(f"成功保存股票 {symbol} 的技术指标数据")
+                return True
+                
+            except Exception as e:
+                session.rollback()
+                logger.error(f"保存股票 {symbol} 技术指标数据失败: {e}")
+                return False
+            finally:
+                session.close()
+                
+        except Exception as e:
+            logger.error(f"处理股票 {symbol} 技术指标时发生未知错误: {e}")
+            return False
+    
+    def calculate_all_stocks_technical(self, start_index: int = 0, count: int = None) -> dict:
+        """
+        计算多只股票的技术指标
+        
+        Args:
+            start_index: 起始股票索引
+            count: 要计算的股票数量
+            
+        Returns:
+            dict: 计算结果统计 {total: 总数, success: 成功数, failed: 失败数}
+        """
+        result = {'total': 0, 'success': 0, 'failed': 0}
+        
+        try:
+            logger.info(f"开始计算股票技术指标，起始索引: {start_index}，限制数量: {'全部' if count is None else count}")
+            
+            # 获取股票列表
+            session = self.db_manager.get_session()
+            try:
+                # 使用offset和limit获取指定范围的股票
+                query = session.query(StockBasic).filter_by(status=1).order_by(StockBasic.symbol)
+                query = query.offset(start_index)
+                if count is not None:
+                    query = query.limit(count)
+                
+                stocks = query.all()
+                symbols = [stock.symbol for stock in stocks]
+                result['total'] = len(symbols)
+                logger.info(f"需要计算 {len(symbols)} 只股票的技术指标")
+                
+            except Exception as e:
+                logger.error(f"获取股票列表失败: {e}")
+                return result
+            finally:
+                session.close()
+            
+            # 逐个计算每只股票的技术指标
+            for i, symbol in enumerate(symbols, 1):
+                logger.info(f"处理股票 {i}/{len(symbols)}: {symbol}")
+                
+                if self.calculate_stock_technical(symbol):
+                    result['success'] += 1
+                else:
+                    result['failed'] += 1
+                
+                # 避免频繁操作数据库，每处理5只股票暂停1秒
+                if i % 5 == 0 and i < len(symbols):
+                    time.sleep(1)
+            
+            logger.info(f"技术指标计算完成，总计: {result['total']}，成功: {result['success']}，失败: {result['failed']}")
+            return result
+            
+        except Exception as e:
+            logger.error(f"批量计算技术指标时发生未知错误: {e}")
+            return result

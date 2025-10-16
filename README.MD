@@ -94,6 +94,12 @@ python3 src/main.py data history --truncate
 
 # 完整参数示例
 python3 src/main.py data history --batch-size 5 --count 30 --start-index 50 --truncate
+
+# 计算指定股票的技术指标
+python3 src/main.py data technical --symbol 600000
+
+# 计算部分股票的技术指标
+python3 src/main.py data technical --start-index 0 --count 10
 ```
 
 #### 指定运行环境
