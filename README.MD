@@ -145,4 +145,7 @@ python3 src/main.py data --help
 
 ## 许可证
 
-MIT License
+本项目采用 Apache 2.0 许可证开源，您可以在遵守许可证条款的前提下自由使用、修改和分发本项目的代码。
+
+详细信息请参阅 [LICENSE](LICENSE) 文件。
+
