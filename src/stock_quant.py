@@ -9,11 +9,9 @@ import logging
 # 使用绝对导入
 from db.database import DatabaseManager
 from thread_manager import ThreadPoolManager
-from models.stock_basic import StockBasic
-from models.stock_daily import StockDaily
-from models.stock_history_success import StockHistorySuccess
 from config import get_config
 from technical_analyzer import TechnicalAnalyzer
+from repositories.repository_manager import RepositoryManager
 logger = logging.getLogger(__name__)
 
 class StockQuantSystem:
@@ -68,19 +66,14 @@ class StockQuantSystem:
 
         session = self.db_manager.get_session()
         try:
+            repo_manager = RepositoryManager(session)
             for stock in all_stocks:
-                existing = session.query(StockBasic).filter_by(symbol=stock['symbol']).first()
-                if existing:
-                    existing.name = stock['name']
-                    existing.exchange = stock['exchange']
-                else:
-                    new_stock = StockBasic(
-                        symbol=stock['symbol'],
-                        name=stock['name'],
-                        exchange=stock['exchange'],
-                        list_date=datetime.now().date()
-                    )
-                    session.add(new_stock)
+                repo_manager.stock_basic.create_or_update(
+                    symbol=stock['symbol'],
+                    name=stock['name'],
+                    exchange=stock['exchange'],
+                    list_date=datetime.now().date()
+                )
 
             session.commit()
             logger.info(f"成功保存 {len(all_stocks)} 只股票到数据库")
@@ -117,11 +110,8 @@ class StockQuantSystem:
         try:
             # 先查询数据库中该股票的最大trade_date
             db_start_date = None
-            session = None
             try:
-                session = self.db_manager.get_session()
-                # 查询该股票在stock_daily表中的最大trade_date
-                max_date = session.query(func.max(StockDaily.trade_date)).filter_by(symbol=symbol).scalar()
+                max_date = self.repository_manager.stock_daily_repository.get_latest_trade_date(symbol)
                 
                 if max_date:
                     # 如果存在数据，设置db_start_date为最大日期+1
@@ -132,9 +122,6 @@ class StockQuantSystem:
                     logger.info(f"股票 {symbol} 无历史数据，使用初始开始日期")
             except Exception as e:
                 logger.error(f"查询股票 {symbol} 最大日期失败: {e}")
-            finally:
-                if session:
-                    session.close()
             
             # 设置最终的start_date，优先使用db_start_date
             if db_start_date:
@@ -211,52 +198,11 @@ class StockQuantSystem:
             logger.warning(f"股票 {symbol} 没有数据需要保存")
             return
 
-        session = self.db_manager.get_session()
-        success_count = 0
-
         try:
-            for _, row in df.iterrows():
-                # 检查记录是否已存在
-                existing = session.query(StockDaily).filter_by(
-                    symbol=symbol,
-                    trade_date=row['trade_date']
-                ).first()
-
-                if existing:
-                    # 更新现有记录
-                    existing.open = float(row['open']) if pd.notna(row.get('open')) else None
-                    existing.high = float(row['high']) if pd.notna(row.get('high')) else None
-                    existing.low = float(row['low']) if pd.notna(row.get('low')) else None
-                    existing.close = float(row['close']) if pd.notna(row.get('close')) else None
-                    existing.volume = int(row['volume']) if pd.notna(row.get('volume')) else None
-                    existing.amount = float(row['amount']) if pd.notna(row.get('amount')) else None
-                    existing.turnover_rate = float(row['turnover_rate']) if pd.notna(row.get('turnover_rate')) else None
-                else:
-                    # 创建新记录
-                    daily_data = StockDaily(
-                        symbol=symbol,
-                        trade_date=row['trade_date'],
-                        open=float(row['open']) if pd.notna(row.get('open')) else None,
-                        high=float(row['high']) if pd.notna(row.get('high')) else None,
-                        low=float(row['low']) if pd.notna(row.get('low')) else None,
-                        close=float(row['close']) if pd.notna(row.get('close')) else None,
-                        volume=int(row['volume']) if pd.notna(row.get('volume')) else None,
-                        amount=float(row['amount']) if pd.notna(row.get('amount')) else None,
-                        turnover_rate=float(row['turnover_rate']) if pd.notna(row.get('turnover_rate')) else None,
-                        adjust_flag='hfq'  # 后复权
-                    )
-                    session.add(daily_data)
-
-                success_count += 1
-
-            session.commit()
+            success_count = self.repository_manager.stock_daily_repository.bulk_create_from_dataframe(df)
             logger.info(f"成功保存股票 {symbol} 的 {success_count} 条日线数据")
-
         except Exception as e:
-            session.rollback()
             logger.error(f"保存股票 {symbol} 日线数据失败: {e}")
-        finally:
-            session.close()
 
     def update_single_stock_daily(self, symbol: str):
         """
@@ -269,22 +215,20 @@ class StockQuantSystem:
             logger.info(f"开始更新股票 {symbol} 的日线数据")
 
             # 获取数据库中该股票最新的交易日期
-            session = self.db_manager.get_session()
             try:
-                latest_record = session.query(StockDaily).filter_by(symbol=symbol) \
-                    .order_by(StockDaily.trade_date.desc()).first()
+                latest_date = self.repository_manager.stock_daily_repository.get_latest_trade_date(symbol)
 
-                if latest_record:
+                if latest_date:
                     # 从最新日期的下一天开始获取
-                    start_date = (latest_record.trade_date + timedelta(days=1)).strftime('%Y%m%d')
-                    logger.info(f"股票 {symbol} 最新数据日期: {latest_record.trade_date}, 从 {start_date} 开始更新")
+                    start_date = (latest_date + timedelta(days=1)).strftime('%Y%m%d')
+                    logger.info(f"股票 {symbol} 最新数据日期: {latest_date}, 从 {start_date} 开始更新")
                 else:
                     # 如果没有数据，获取全部历史数据
                     start_date = None
                     logger.info(f"股票 {symbol} 没有历史数据，获取全部数据")
-
-            finally:
-                session.close()
+            except Exception as e:
+                logger.error(f"获取股票 {symbol} 最新交易日期失败: {e}")
+                start_date = None
 
             # 获取日线数据
             df = self.get_stock_daily_data(symbol, start_date=start_date)
@@ -313,10 +257,9 @@ class StockQuantSystem:
 
         logger.info("开始更新所有股票的日线数据...")
 
-        session = self.db_manager.get_session()
         try:
-            # 获取所有正常状态的股票
-            stocks = session.query(StockBasic).filter_by(status=1).all()
+            # 获取所有股票
+            stocks = self.repository_manager.stock_basic_repository.get_all()
             symbols = [stock.symbol for stock in stocks]
 
             logger.info(f"共需要更新 {len(symbols)} 只股票的日线数据")
@@ -345,8 +288,6 @@ class StockQuantSystem:
 
         except Exception as e:
             logger.error(f"更新日线数据失败: {e}")
-        finally:
-            session.close()
 
     def get_all_stocks_full_history(self, batch_size: int = None, start_index: int = 0, count: int = None):
         """
@@ -372,21 +313,12 @@ class StockQuantSystem:
         session = self.db_manager.get_session()
         try:
             # 首先查询总共有多少只正常状态的股票
-            total_stocks = session.query(func.count(StockBasic.symbol)).filter_by(status=1).scalar()
+            repo_manager = RepositoryManager(session)
+            total_stocks = repo_manager.stock_basic.count_by_status(1)
             logger.info(f"总共有 {total_stocks} 只正常状态的股票")
             
             # 使用offset和limit直接在数据库层面获取指定范围的股票
-            query = session.query(StockBasic).filter_by(status=1).order_by(StockBasic.symbol)
-            
-            # 应用offset
-            query = query.offset(start_index)
-            
-            # 应用limit，如果count为None则不限制
-            if count is not None:
-                query = query.limit(count)
-            
-            # 执行查询
-            stocks = query.all()
+            stocks = repo_manager.stock_basic.get_by_status_with_offset_limit(1, start_index, count)
             symbols = [stock.symbol for stock in stocks]
             
             logger.info(f"本次需要获取 {len(symbols)} 只股票的完整历史数据")
@@ -465,32 +397,10 @@ class StockQuantSystem:
             start_date: 开始日期
             end_date: 结束日期
         """
-        session = self.db_manager.get_session()
         try:
-            # 先查询是否已存在该股票的记录
-            record = session.query(StockHistorySuccess).filter_by(symbol=symbol).first()
-            
-            if record:
-                # 存在则更新记录
-                record.start_date = start_date
-                record.end_date = end_date
-                logger.info(f"更新股票 {symbol} 的历史数据记录: {start_date} 到 {end_date}")
-            else:
-                # 不存在则插入新记录
-                record = StockHistorySuccess(
-                    symbol=symbol,
-                    start_date=start_date,
-                    end_date=end_date,
-                )
-                session.add(record)
-                logger.info(f"新增股票 {symbol} 的历史数据记录: {start_date} 到 {end_date}")
-            
-            session.commit()
+            self.repository_manager.stock_history_success_repository.create_or_update(symbol, start_date, end_date)
         except Exception as e:
-            session.rollback()
             logger.error(f"保存/更新记录失败: {e}")
-        finally:
-            session.close()
     
     def calculate_stock_technical(self, symbol: str) -> bool:
         """
@@ -506,11 +416,9 @@ class StockQuantSystem:
             logger.info(f"开始计算股票 {symbol} 的技术指标")
             
             # 获取数据库中的日线数据
-            session = self.db_manager.get_session()
             try:
                 # 查询该股票的所有日线数据，按日期排序
-                daily_data = session.query(StockDaily).filter_by(symbol=symbol)\
-                    .order_by(StockDaily.trade_date.asc()).all()
+                daily_data = self.repository_manager.stock_daily_repository.get_by_symbol(symbol)
                 
                 if not daily_data:
                     logger.warning(f"股票 {symbol} 没有日线数据")
@@ -531,8 +439,6 @@ class StockQuantSystem:
             except Exception as e:
                 logger.error(f"获取股票 {symbol} 日线数据失败: {e}")
                 return False
-            finally:
-                session.close()
             
             # 计算技术指标
             try:
@@ -542,54 +448,33 @@ class StockQuantSystem:
                 logger.error(f"计算股票 {symbol} 技术指标失败: {e}")
                 return False
             
-            # 准备数据用于数据库存储
-            tech_data_list = self.tech_analyzer.prepare_data_for_db(symbol, tech_df)
+            # 准备技术指标数据
+            tech_data_list = self.tech_analyzer.prepare_technical_data(df)
+            
+            # 为每个数据项添加股票代码
+            for data in tech_data_list:
+                data['symbol'] = symbol
             
             # 保存到数据库
-            session = self.db_manager.get_session()
             try:
-                # 导入StockTechnical模型
-                from models.stock_technical import StockTechnical
-                
-                for tech_data in tech_data_list:
-                    # 检查是否已存在该日期的技术指标数据
-                    existing = session.query(StockTechnical).filter_by(
-                        symbol=symbol,
-                        trade_date=tech_data['trade_date']
-                    ).first()
-                    
-                    if existing:
-                        # 更新现有记录
-                        for key, value in tech_data.items():
-                            if key not in ['symbol', 'trade_date']:
-                                setattr(existing, key, value)
-                    else:
-                        # 创建新记录
-                        new_tech = StockTechnical(**tech_data)
-                        session.add(new_tech)
-                
-                session.commit()
+                # 批量创建或更新技术指标数据
+                self.repository_manager.stock_technical_repository.batch_create_or_update(tech_data_list)
                 logger.info(f"成功保存股票 {symbol} 的技术指标数据")
                 return True
-                
             except Exception as e:
-                session.rollback()
                 logger.error(f"保存股票 {symbol} 技术指标数据失败: {e}")
                 return False
-            finally:
-                session.close()
                 
         except Exception as e:
             logger.error(f"处理股票 {symbol} 技术指标时发生未知错误: {e}")
             return False
     
-    def calculate_all_stocks_technical(self, start_index: int = 0, count: int = None) -> dict:
+    def calculate_all_stocks_technical(self, symbols: list = None) -> dict:
         """
         计算多只股票的技术指标
         
         Args:
-            start_index: 起始股票索引
-            count: 要计算的股票数量
+            symbols: 股票代码列表，如果为None则计算所有股票
             
         Returns:
             dict: 计算结果统计 {total: 总数, success: 成功数, failed: 失败数}
@@ -597,40 +482,30 @@ class StockQuantSystem:
         result = {'total': 0, 'success': 0, 'failed': 0}
         
         try:
-            logger.info(f"开始计算股票技术指标，起始索引: {start_index}，限制数量: {'全部' if count is None else count}")
-            
-            # 获取股票列表
-            session = self.db_manager.get_session()
-            try:
-                # 使用offset和limit获取指定范围的股票
-                query = session.query(StockBasic).filter_by(status=1).order_by(StockBasic.symbol)
-                query = query.offset(start_index)
-                if count is not None:
-                    query = query.limit(count)
-                
-                stocks = query.all()
+            # 如果没有指定股票列表，则获取所有正常状态的股票
+            if symbols is None:
+                stocks = self.repository_manager.stock_basic_repository.get_all()
                 symbols = [stock.symbol for stock in stocks]
-                result['total'] = len(symbols)
-                logger.info(f"需要计算 {len(symbols)} 只股票的技术指标")
-                
-            except Exception as e:
-                logger.error(f"获取股票列表失败: {e}")
-                return result
-            finally:
-                session.close()
             
-            # 逐个计算每只股票的技术指标
-            for i, symbol in enumerate(symbols, 1):
-                logger.info(f"处理股票 {i}/{len(symbols)}: {symbol}")
+            result['total'] = len(symbols)
+            logger.info(f"需要计算 {len(symbols)} 只股票的技术指标")
+            
+            # 创建线程池
+            with ThreadPoolExecutor(max_workers=10) as executor:
+                # 提交任务
+                futures = {executor.submit(self.calculate_stock_technical, symbol): symbol for symbol in symbols}
                 
-                if self.calculate_stock_technical(symbol):
-                    result['success'] += 1
-                else:
-                    result['failed'] += 1
-                
-                # 避免频繁操作数据库，每处理5只股票暂停1秒
-                if i % 5 == 0 and i < len(symbols):
-                    time.sleep(1)
+                # 处理结果
+                for future in as_completed(futures):
+                    symbol = futures[future]
+                    try:
+                        if future.result():
+                            result['success'] += 1
+                        else:
+                            result['failed'] += 1
+                    except Exception as e:
+                        logger.error(f"股票 {symbol} 技术指标计算失败: {str(e)}")
+                        result['failed'] += 1
             
             logger.info(f"技术指标计算完成，总计: {result['total']}，成功: {result['success']}，失败: {result['failed']}")
             return result

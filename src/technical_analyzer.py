@@ -233,16 +233,15 @@ class TechnicalAnalyzer:
             logger.error(f"计算技术指标失败: {e}")
             raise
     
-    def prepare_data_for_db(self, symbol: str, df: pd.DataFrame) -> list:
+    def prepare_technical_data(self, df: pd.DataFrame) -> list:
         """
-        准备数据用于存储到数据库
+        准备技术指标数据列表，供外部使用
         
         Args:
-            symbol: 股票代码
             df: 包含技术指标计算结果的DataFrame
         
         Returns:
-            可用于批量插入数据库的字典列表
+            技术指标数据字典列表
         """
         data_list = []
         
@@ -250,7 +249,6 @@ class TechnicalAnalyzer:
             # 检查关键列是否存在且不为空
             if pd.notna(row.get('trade_date')) and pd.notna(row.get('close')):
                 tech_data = {
-                    'symbol': symbol,
                     'trade_date': row['trade_date']
                 }
                 
